@@ -1,7 +1,12 @@
 use crate::domain::{Collector, Metric};
 use crate::metrics::no_operation::NoOpCollector;
-use prometheus::{IntGauge, Registry};
+use crate::metrics::util::{Measurement, maybe_gauge};
+use prometheus::Registry;
+use prometheus::core::Desc;
+use prometheus::proto::MetricFamily;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use tokio::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -67,127 +72,131 @@ where
             return Ok(Box::new(NoOpCollector::new()));
         }
 
-        let mut swap_metrics = None;
-        if self.config.report_swap {
-            swap_metrics = Some(SwapMetrics::register(registry)?);
-        }
-
-        let ram_metrics = RamMetrics::register(registry)?;
-
-        Ok(Box::new(MemoryUsageCollector::new(
-            ram_metrics,
-            swap_metrics,
-            self.data_source,
-        )))
+        let collector = MemoryUsageCollector {
+            measurement: Measurement::new(),
+            report_swap: self.config.report_swap,
+            data_source: self.data_source,
+        };
+        registry.register(Box::new(Metrics::new(
+            collector.measurement.clone(),
+            self.config.report_swap,
+        )?))?;
+        Ok(Box::new(collector))
     }
 }
 
-struct SwapMetrics {
-    total: IntGauge,
-    free: IntGauge,
-    used: IntGauge,
+struct MemorySnapshot {
+    timestamp: Instant,
+    ram: Option<MemoryStats>,
+    swap: Option<SwapStats>,
 }
 
-impl SwapMetrics {
-    fn register(registry: &Registry) -> anyhow::Result<Self> {
-        let total = IntGauge::new(
-            "system_swap_total_bytes",
-            "Total amount of swap space available",
-        )?;
-        registry.register(Box::new(total.clone()))?;
+struct Metrics {
+    state: Measurement<MemorySnapshot>,
+    ram: Vec<Desc>,
+    swap: Vec<Desc>,
+}
 
-        let free = IntGauge::new(
-            "system_swap_free_bytes",
-            "Amount of swap space currently unused",
-        )?;
-        registry.register(Box::new(free.clone()))?;
+impl Metrics {
+    fn new(state: Measurement<MemorySnapshot>, report_swap: bool) -> anyhow::Result<Self> {
+        let ram = Self::descriptors(&[
+            (
+                "system_memory_total_bytes",
+                "Total physical RAM installed on the system",
+            ),
+            (
+                "system_memory_used_bytes",
+                "Amount of memory currently used by programs (Non-reclaimable)",
+            ),
+            (
+                "system_memory_free_bytes",
+                "Amount of memory that is completely unused (does not include cache/buffers)",
+            ),
+            (
+                "system_memory_available_bytes",
+                "Estimate of how much memory is available for starting new applications without swapping",
+            ),
+            (
+                "system_memory_buffers_bytes",
+                "Memory used by kernel buffers (metadata/raw block storage)",
+            ),
+            (
+                "system_memory_cache_bytes",
+                "Memory used by the page cache and reclaimable slab objects",
+            ),
+        ])?;
+        let swap = if report_swap {
+            Self::descriptors(&[
+                (
+                    "system_swap_total_bytes",
+                    "Total amount of swap space available",
+                ),
+                (
+                    "system_swap_free_bytes",
+                    "Amount of swap space currently unused",
+                ),
+                (
+                    "system_swap_used_bytes",
+                    "Amount of swap space currently in use",
+                ),
+            ])?
+        } else {
+            Vec::new()
+        };
+        Ok(Self { state, ram, swap })
+    }
 
-        let used = IntGauge::new(
-            "system_swap_used_bytes",
-            "Amount of swap space currently in use",
-        )?;
-        registry.register(Box::new(used.clone()))?;
-
-        Ok(Self { total, free, used })
+    fn descriptors(definitions: &[(&str, &str)]) -> anyhow::Result<Vec<Desc>> {
+        definitions
+            .iter()
+            .map(|(name, help)| {
+                Ok(Desc::new(
+                    (*name).into(),
+                    (*help).into(),
+                    vec![],
+                    HashMap::new(),
+                )?)
+            })
+            .collect()
     }
 }
 
-#[derive(Clone)]
-struct RamMetrics {
-    total: IntGauge,
-    used: IntGauge,
-    free: IntGauge,
-    avail: IntGauge,
-    buffers: IntGauge,
-    cache: IntGauge,
-}
+impl prometheus::core::Collector for Metrics {
+    fn desc(&self) -> Vec<&Desc> {
+        self.ram.iter().chain(&self.swap).collect()
+    }
 
-impl RamMetrics {
-    fn register(registry: &Registry) -> anyhow::Result<Self> {
-        let total = IntGauge::new(
-            "system_memory_total_bytes",
-            "Total physical RAM installed on the system",
-        )?;
-        registry.register(Box::new(total.clone()))?;
-
-        let used = IntGauge::new(
-            "system_memory_used_bytes",
-            "Amount of memory currently used by programs (Non-reclaimable)",
-        )?;
-        registry.register(Box::new(used.clone()))?;
-
-        let free = IntGauge::new(
-            "system_memory_free_bytes",
-            "Amount of memory that is completely unused (does not include cache/buffers)",
-        )?;
-        registry.register(Box::new(free.clone()))?;
-
-        let avail = IntGauge::new(
-            "system_memory_available_bytes",
-            "Estimate of how much memory is available for starting new applications without swapping",
-        )?;
-        registry.register(Box::new(avail.clone()))?;
-
-        let buffers = IntGauge::new(
-            "system_memory_buffers_bytes",
-            "Memory used by kernel buffers (metadata/raw block storage)",
-        )?;
-        registry.register(Box::new(buffers.clone()))?;
-
-        let cache = IntGauge::new(
-            "system_memory_cache_bytes",
-            "Memory used by the page cache and reclaimable slab objects",
-        )?;
-        registry.register(Box::new(cache.clone()))?;
-
-        Ok(Self {
-            total,
-            used,
-            free,
-            avail,
-            buffers,
-            cache,
-        })
+    fn collect(&self) -> Vec<MetricFamily> {
+        self.state
+            .read(|snapshot| {
+                let mut families = Vec::new();
+                if let Some(ram) = &snapshot.ram {
+                    for (desc, value) in self.ram.iter().zip([
+                        ram.total,
+                        ram.used,
+                        ram.free,
+                        ram.available,
+                        ram.buffers,
+                        ram.cache,
+                    ]) {
+                        maybe_gauge(&mut families, desc, &[], Some(value));
+                    }
+                }
+                if let Some(swap) = &snapshot.swap {
+                    for (desc, value) in self.swap.iter().zip([swap.total, swap.free, swap.used]) {
+                        maybe_gauge(&mut families, desc, &[], Some(value));
+                    }
+                }
+                families
+            })
+            .unwrap_or_default()
     }
 }
 
 struct MemoryUsageCollector<T> {
-    ram_metrics: RamMetrics,
-    swap_metrics: Option<SwapMetrics>,
+    measurement: Measurement<MemorySnapshot>,
+    report_swap: bool,
     data_source: T,
-}
-
-impl<T> MemoryUsageCollector<T>
-where
-    T: DataSource + Send + Sync + 'static,
-{
-    fn new(ram_metrics: RamMetrics, swap_metrics: Option<SwapMetrics>, data_source: T) -> Self {
-        Self {
-            ram_metrics,
-            swap_metrics,
-            data_source,
-        }
-    }
 }
 
 #[async_trait::async_trait]
@@ -197,21 +206,180 @@ where
 {
     #[tracing::instrument(level = "debug", skip_all)]
     async fn collect(&self) -> anyhow::Result<()> {
-        if let Some(swap_metrics) = &self.swap_metrics {
-            let stats = self.data_source.swap().await?;
-            swap_metrics.free.set(stats.free as i64);
-            swap_metrics.used.set(stats.used as i64);
-            swap_metrics.total.set(stats.total as i64);
-        }
-
-        let stats = self.data_source.memory().await?;
-        self.ram_metrics.free.set(stats.free as i64);
-        self.ram_metrics.used.set(stats.used as i64);
-        self.ram_metrics.total.set(stats.total as i64);
-        self.ram_metrics.avail.set(stats.available as i64);
-        self.ram_metrics.buffers.set(stats.buffers as i64);
-        self.ram_metrics.cache.set(stats.cache as i64);
-
+        let swap = if self.report_swap {
+            self.data_source
+                .swap()
+                .await
+                .inspect_err(|e| tracing::error!(error=?e, "Failed to collect swap statistics"))
+                .ok()
+        } else {
+            None
+        };
+        
+        let ram = self
+            .data_source
+            .memory()
+            .await
+            .inspect_err(|e| tracing::error!(error=?e, "Failed to collect memory statistics"))
+            .ok();
+        
+        let snapshot = MemorySnapshot {
+            timestamp: Instant::now(),
+            ram,
+            swap,
+        };
+        
+        self.measurement
+            .update_if(Some(snapshot), |old, new| old.timestamp < new.timestamp);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prometheus::TextEncoder;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Source {
+        ram_calls: AtomicUsize,
+        swap_calls: AtomicUsize,
+    }
+    impl Source {
+        fn new() -> Self {
+            Self {
+                ram_calls: AtomicUsize::new(0),
+                swap_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+    impl DataSource for Source {
+        async fn memory(&self) -> anyhow::Result<MemoryStats> {
+            let call = self.ram_calls.fetch_add(1, Ordering::SeqCst);
+            anyhow::ensure!(!matches!(call, 2 | 3), "RAM read failed");
+            Ok(MemoryStats {
+                total: 100 + call as u64,
+                used: 30,
+                free: 50,
+                available: 60,
+                buffers: 10,
+                cache: 10,
+            })
+        }
+        async fn swap(&self) -> anyhow::Result<SwapStats> {
+            let call = self.swap_calls.fetch_add(1, Ordering::SeqCst);
+            anyhow::ensure!(!matches!(call, 1 | 3), "swap read failed");
+            Ok(SwapStats {
+                total: 100 + call as u64,
+                free: 80,
+                used: 20,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ram_and_swap_failures_are_independent_and_recover() {
+        let registry = Registry::new();
+        let collector = MemoryUsage::new(
+            Config {
+                enabled: true,
+                report_swap: true,
+            },
+            Source::new(),
+        )
+        .register(&registry)
+        .unwrap();
+        assert!(registry.gather().is_empty());
+        collector.collect().await.unwrap();
+        assert_eq!(registry.gather().len(), 9);
+        let text = TextEncoder::new()
+            .encode_to_string(&registry.gather())
+            .unwrap();
+        for (name, value) in [
+            ("total", 100),
+            ("used", 30),
+            ("free", 50),
+            ("available", 60),
+            ("buffers", 10),
+            ("cache", 10),
+        ] {
+            assert!(text.contains(&format!("system_memory_{name}_bytes {value}\n")));
+        }
+        for (name, value) in [("total", 100), ("free", 80), ("used", 20)] {
+            assert!(text.contains(&format!("system_swap_{name}_bytes {value}\n")));
+        }
+        // Swap fails, but RAM is collected again rather than retaining its
+        // previous value or being skipped entirely.
+        collector.collect().await.unwrap();
+        assert_eq!(registry.gather().len(), 6);
+        let text = TextEncoder::new()
+            .encode_to_string(&registry.gather())
+            .unwrap();
+        assert!(!text.contains("system_swap_"));
+        assert!(text.contains("system_memory_total_bytes 101\n"));
+        // RAM fails, but swap recovers independently.
+        collector.collect().await.unwrap();
+        assert_eq!(registry.gather().len(), 3);
+        let text = TextEncoder::new()
+            .encode_to_string(&registry.gather())
+            .unwrap();
+        assert!(!text.contains("system_memory_"));
+        assert!(text.contains("system_swap_total_bytes 102\n"));
+        collector.collect().await.unwrap();
+        assert!(registry.gather().is_empty());
+        collector.collect().await.unwrap();
+        assert_eq!(registry.gather().len(), 9);
+    }
+
+    struct UnreachableSwap;
+    impl DataSource for UnreachableSwap {
+        async fn memory(&self) -> anyhow::Result<MemoryStats> {
+            Ok(MemoryStats::default())
+        }
+        async fn swap(&self) -> anyhow::Result<SwapStats> {
+            panic!("disabled swap datasource called")
+        }
+    }
+
+    #[tokio::test]
+    async fn test_swap_disabled_is_not_read_and_real_zero_values_are_reported() {
+        let registry = Registry::new();
+        let collector = MemoryUsage::new(Config::default(), UnreachableSwap)
+            .register(&registry)
+            .unwrap();
+        collector.collect().await.unwrap();
+        let families = registry.gather();
+        assert_eq!(families.len(), 6);
+        assert!(
+            families
+                .iter()
+                .all(|f| f.name().starts_with("system_memory_")
+                    && f.get_metric()[0].get_gauge().value() == 0.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_disabled_memory_collector_does_not_read() {
+        struct UnreachableSource;
+        impl DataSource for UnreachableSource {
+            async fn memory(&self) -> anyhow::Result<MemoryStats> {
+                panic!("disabled RAM datasource called")
+            }
+            async fn swap(&self) -> anyhow::Result<SwapStats> {
+                panic!("disabled swap datasource called")
+            }
+        }
+        let registry = Registry::new();
+        let collector = MemoryUsage::new(
+            Config {
+                enabled: false,
+                report_swap: true,
+            },
+            UnreachableSource,
+        )
+        .register(&registry)
+        .unwrap();
+        collector.collect().await.unwrap();
+        assert!(registry.gather().is_empty());
     }
 }
