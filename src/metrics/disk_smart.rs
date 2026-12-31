@@ -238,13 +238,13 @@ impl Metrics {
             )?,
             nvme_data_read: Desc::new(
                 "system_smart_nvme_data_units_read_total".into(),
-                "Total NVMe data units read (512 byte units)".into(),
+                "Total NVMe data units read (each unit is 512000 bytes)".into(),
                 labels.clone(),
                 HashMap::new(),
             )?,
             nvme_data_written: Desc::new(
                 "system_smart_nvme_data_units_written_total".into(),
-                "Total NVMe data units written (512 byte units)".into(),
+                "Total NVMe data units written (each unit is 512000 bytes)".into(),
                 labels.clone(),
                 HashMap::new(),
             )?,
