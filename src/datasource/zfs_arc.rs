@@ -1,5 +1,6 @@
 use crate::datasource::Reader;
 use crate::metrics::zfs_arc::{DataSource, ZfsArcStats};
+use std::collections::HashMap;
 use tokio::time::Instant;
 
 const PATH_ARCSTATS: &str = "/proc/spl/kstat/zfs/arcstats";
@@ -25,14 +26,7 @@ where
     async fn zfs_arc(&self) -> anyhow::Result<ZfsArcStats> {
         let content = self.reader.read_to_string(PATH_ARCSTATS).await?;
         let timestamp = Instant::now();
-        let mut stats = ZfsArcStats {
-            timestamp,
-            hits: 0,
-            misses: 0,
-            size: 0,
-            target_size: 0,
-            max_size: 0,
-        };
+        let mut values = HashMap::new();
 
         // arcstats format:
         // line 0: header
@@ -41,27 +35,33 @@ where
         for line in content.lines().skip(2) {
             let mut parts = line.split_whitespace();
             let Some(name) = parts.next() else { continue };
+            if !matches!(name, "hits" | "misses" | "size" | "c" | "c_max") {
+                continue;
+            }
 
             parts.next(); // skip type
-            let Some(value_str) = parts.next() else {
-                continue;
-            };
-
-            let Ok(value) = value_str.parse::<u64>() else {
-                continue;
-            };
-
-            match name {
-                "hits" => stats.hits = value,
-                "misses" => stats.misses = value,
-                "size" => stats.size = value,
-                "c" => stats.target_size = value,
-                "c_max" => stats.max_size = value,
-                _ => {}
-            }
+            let value = parts
+                .next()
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or_else(|| anyhow::anyhow!("Missing or invalid ZFS ARC field: {name}"))?;
+            values.insert(name, value);
         }
 
-        Ok(stats)
+        let required = |name| {
+            values
+                .get(name)
+                .copied()
+                .ok_or_else(|| anyhow::anyhow!("Missing ZFS ARC field: {name}"))
+        };
+
+        Ok(ZfsArcStats {
+            timestamp,
+            hits: required("hits")?,
+            misses: required("misses")?,
+            size: required("size")?,
+            target_size: required("c")?,
+            max_size: required("c_max")?,
+        })
     }
 }
 
@@ -137,10 +137,26 @@ mod tests {
         reader.add_response(PATH_ARCSTATS, malformed);
 
         let data_source = KstatZfs::new(reader);
-        let stats = data_source.zfs_arc().await?;
-
-        assert_eq!(stats.hits, 0);
-        assert_eq!(stats.misses, 50);
+        assert!(data_source.zfs_arc().await.is_err());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_arc_missing_fields_fail_and_real_zeroes_are_valid() {
+        for key in ["hits", "misses", "size", "c", "c_max"] {
+            let content = mock_arcstats_body(0, 0, 0)
+                .lines()
+                .filter(|line| !line.starts_with(&format!("{key} ")))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut reader = HardcodedReader::new();
+            reader.add_response(PATH_ARCSTATS, content);
+            assert!(KstatZfs::new(reader).zfs_arc().await.is_err());
+        }
+        let mut reader = HardcodedReader::new();
+        reader.add_response(PATH_ARCSTATS, mock_arcstats_body(0, 0, 0));
+        let stats = KstatZfs::new(reader).zfs_arc().await.unwrap();
+        assert_eq!(stats.hits, 0);
+        assert_eq!(stats.misses, 0);
     }
 }
