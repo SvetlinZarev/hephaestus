@@ -437,3 +437,57 @@ where
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Source;
+    fn device(path: &str) -> Device {
+        Device {
+            device: path.into(),
+            model: "test".into(),
+            serial_number: "123".into(),
+        }
+    }
+    impl DataSource for Source {
+        async fn disk_smart(&self) -> anyhow::Result<DiskSmartStats> {
+            let mut sata = SataDevice::new(device("/dev/sda"));
+            sata.wear_level = Some(0.8);
+            let unknown = SataDevice::new(device("/dev/sdb"));
+            let mut nvme = NvmeDevice::new(device("/dev/nvme0"));
+            nvme.data_units_read = Some(2);
+            nvme.data_units_written = Some(3);
+            Ok(DiskSmartStats {
+                timestamp: Instant::now(),
+                sata: vec![sata, unknown],
+                nvme: vec![nvme],
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_smart_remaining_life_and_nvme_data_unit_semantics() {
+        let registry = Registry::new();
+        let collector = Smart::new(Config::default(), Source)
+            .register(&registry)
+            .unwrap();
+        collector.collect().await.unwrap();
+        let families = registry.gather();
+        let wear = families
+            .iter()
+            .find(|f| f.name() == "system_smart_sata_wear_level_ratio")
+            .unwrap();
+        assert_eq!(wear.get_metric().len(), 1);
+        assert_eq!(wear.get_metric()[0].get_gauge().value(), 0.8);
+        assert!(wear.help().contains("remaining rated life ratio"));
+        for (name, value) in [
+            ("system_smart_nvme_data_units_read_total", 2.0),
+            ("system_smart_nvme_data_units_written_total", 3.0),
+        ] {
+            let family = families.iter().find(|f| f.name() == name).unwrap();
+            assert!(family.help().contains("512000 bytes"));
+            assert_eq!(family.get_metric()[0].get_counter().value(), value);
+        }
+    }
+}
