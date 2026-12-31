@@ -140,10 +140,19 @@ fn parse_proc_stat(content: &str) -> anyhow::Result<CpuSnapshot> {
             Some(core)
         };
 
-        let mut vals = [0u64; CPU_STATS_COUNT];
-        for (idx, part) in parts.take(CPU_STATS_COUNT).enumerate() {
-            vals[idx] = part.parse::<u64>().unwrap_or(0);
-        }
+        let vals = parts
+            .take(CPU_STATS_COUNT)
+            .map(str::parse::<u64>)
+            .collect::<Result<Vec<_>, _>>()
+            .ok()
+            .and_then(|values| <[u64; CPU_STATS_COUNT]>::try_from(values).ok());
+        let Some(vals) = vals else {
+            if core.is_none() {
+                anyhow::bail!("Missing or invalid aggregate CPU counters");
+            }
+            tracing::debug!(cpu=%name, "Skipping CPU usage: invalid or missing counters");
+            continue;
+        };
         match core {
             None => total = Some(vals),
             Some(core) => {
@@ -242,7 +251,7 @@ cpu0 20 20 20 20 20 20 20 20 20 20
     #[test]
     fn test_parse_proc_stat_preserves_sparse_ids_and_aggregate() {
         let stats = parse_proc_stat(
-            "cpu300 30 0 0 70\ncpu2 20 0 0 80\ncpu 50 0 0 150\ncpujunk 999 0 0 0\n",
+            "cpu300 30 0 0 70 0 0 0 0 0 0\ncpu2 20 0 0 80 0 0 0 0 0 0\ncpu 50 0 0 150 0 0 0 0 0 0\ncpujunk 999 0 0 0\n",
         )
         .unwrap();
         assert_eq!(stats.total[0], 50);
@@ -256,12 +265,28 @@ cpu0 20 20 20 20 20 20 20 20 20 20
         assert!(parse_proc_stat("").is_err());
     }
 
+    #[test]
+    fn test_invalid_cpu_rows_are_not_fabricated_as_zero() {
+        let total = "cpu 0 0 0 100 0 0 0 0 0 0";
+        let good = "cpu7 0 0 0 100 0 0 0 0 0 0";
+        for bad in [
+            "cpu2 invalid 0 0 100 0 0 0 0 0 0",
+            "cpu2 0 0 0 100",
+            "cpu2 18446744073709551616 0 0 100 0 0 0 0 0 0",
+        ] {
+            let stats = parse_proc_stat(&format!("{total}\n{bad}\n{good}")).unwrap();
+            assert_eq!(stats.cores.keys().copied().collect::<Vec<_>>(), vec![7]);
+        }
+        assert!(parse_proc_stat("cpu invalid 0 0 100 0 0 0 0 0 0").is_err());
+        assert!(parse_proc_stat("cpu 0 0 0 100").is_err());
+    }
+
     fn snapshot(cores: &[(usize, u64, u64)]) -> String {
         let user: u64 = cores.iter().map(|(_, user, _)| user).sum();
         let idle: u64 = cores.iter().map(|(_, _, idle)| idle).sum();
-        let mut text = format!("cpu {user} 0 0 {idle}\n");
+        let mut text = format!("cpu {user} 0 0 {idle} 0 0 0 0 0 0\n");
         for (core, user, idle) in cores {
-            text.push_str(&format!("cpu{core} {user} 0 0 {idle}\n"));
+            text.push_str(&format!("cpu{core} {user} 0 0 {idle} 0 0 0 0 0 0\n"));
         }
         text
     }
