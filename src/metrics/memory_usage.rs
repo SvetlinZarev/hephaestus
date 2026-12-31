@@ -215,20 +215,20 @@ where
         } else {
             None
         };
-        
+
         let ram = self
             .data_source
             .memory()
             .await
             .inspect_err(|e| tracing::error!(error=?e, "Failed to collect memory statistics"))
             .ok();
-        
+
         let snapshot = MemorySnapshot {
             timestamp: Instant::now(),
             ram,
             swap,
         };
-        
+
         self.measurement
             .update_if(Some(snapshot), |old, new| old.timestamp < new.timestamp);
         Ok(())

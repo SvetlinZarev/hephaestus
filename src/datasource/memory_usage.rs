@@ -1,5 +1,6 @@
 use crate::datasource::Reader;
 use crate::metrics::memory_usage::{DataSource, MemoryStats, SwapStats};
+use std::collections::HashMap;
 
 const PATH_MEM_INFO: &str = "/proc/meminfo";
 
@@ -26,13 +27,13 @@ where
             Some((value, unit)) => (value, unit),
         };
 
-        let value = value.trim().parse::<u64>().unwrap_or(0);
+        let value = value.trim().parse::<u64>().ok()?;
         let unit = unit.trim();
 
         let value = match unit {
             "" => value,
-            "kB" => value * 1024,
-            "mB" => value * 1024 * 1024,
+            "kB" => value.checked_mul(1024)?,
+            "mB" => value.checked_mul(1024 * 1024)?,
             _ => {
                 tracing::info!(
                     "unit" = unit,
@@ -53,53 +54,33 @@ where
 {
     #[tracing::instrument(level = "debug", skip_all)]
     async fn swap(&self) -> anyhow::Result<SwapStats> {
-        let mut total = 0;
-        let mut free = 0;
-
         let mem_info = self.reader.read_to_string(PATH_MEM_INFO).await?;
-        for line in mem_info.lines() {
-            let Some((key, value)) = self.parse_line(line) else {
-                continue;
-            };
-
-            match key {
-                "SwapTotal" => total = value,
-                "SwapFree" => free = value,
-                _ => {}
-            }
-        }
-
+        let values = mem_info
+            .lines()
+            .filter_map(|line| self.parse_line(line))
+            .collect::<HashMap<_, _>>();
+        let total = required(&values, "SwapTotal")?;
+        let free = required(&values, "SwapFree")?;
         let used = total.saturating_sub(free);
         Ok(SwapStats { total, used, free })
     }
 
     #[tracing::instrument(level = "debug", skip_all)]
     async fn memory(&self) -> anyhow::Result<MemoryStats> {
-        let mut total = 0;
-        let mut free = 0;
-        let mut available = 0;
-        let mut buffers = 0;
-        let mut cached = 0;
-        let mut sreclaimable = 0;
-
         let mem_info = self.reader.read_to_string(PATH_MEM_INFO).await?;
-        for line in mem_info.lines() {
-            let Some((key, value)) = self.parse_line(line) else {
-                continue;
-            };
-
-            match key {
-                "MemTotal" => total = value,
-                "MemFree" => free = value,
-                "MemAvailable" => available = value,
-                "Buffers" => buffers = value,
-                "Cached" => cached = value,
-                "SReclaimable" => sreclaimable = value,
-                _ => {}
-            }
-        }
-
-        let cache_total = cached + sreclaimable;
+        let values = mem_info
+            .lines()
+            .filter_map(|line| self.parse_line(line))
+            .collect::<HashMap<_, _>>();
+        let total = required(&values, "MemTotal")?;
+        let free = required(&values, "MemFree")?;
+        let available = required(&values, "MemAvailable")?;
+        let buffers = required(&values, "Buffers")?;
+        let cached = required(&values, "Cached")?;
+        let sreclaimable = required(&values, "SReclaimable")?;
+        let cache_total = cached
+            .checked_add(sreclaimable)
+            .ok_or_else(|| anyhow::anyhow!("Memory cache size overflow"))?;
         let used = total
             .saturating_sub(free)
             .saturating_sub(buffers)
@@ -114,6 +95,13 @@ where
             cache: cache_total,
         })
     }
+}
+
+fn required(values: &HashMap<&str, u64>, key: &str) -> anyhow::Result<u64> {
+    values
+        .get(key)
+        .copied()
+        .ok_or_else(|| anyhow::anyhow!("Missing or invalid memory field: {key}"))
 }
 
 #[cfg(test)]
@@ -211,5 +199,52 @@ DirectMap1G:    49283072 kB
         assert_eq!(swap.total, 8_589_930_496);
         assert_eq!(swap.free, 2_147_483_648);
         assert_eq!(swap.used, 6_442_446_848);
+    }
+
+    #[tokio::test]
+    async fn test_missing_invalid_and_overflowing_memory_fields_fail() {
+        for key in [
+            "MemTotal",
+            "MemFree",
+            "MemAvailable",
+            "Buffers",
+            "Cached",
+            "SReclaimable",
+        ] {
+            let base = MEM_INFO
+                .lines()
+                .filter(|line| !line.starts_with(&format!("{key}:")))
+                .collect::<Vec<_>>()
+                .join("\n");
+            for bad in [
+                String::new(),
+                format!("{key}: invalid kB"),
+                format!("{key}: 18446744073709551615 kB"),
+            ] {
+                let mut reader = HardcodedReader::new();
+                reader.add_response(PATH_MEM_INFO, format!("{base}\n{bad}\n"));
+                assert!(MemoryUsage::new(reader).memory().await.is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_missing_invalid_swap_fails_but_valid_zero_swap_succeeds() {
+        for text in [
+            "SwapFree: 0 kB",
+            "SwapTotal: invalid kB\nSwapFree: 0 kB",
+            "SwapTotal: 0 kB",
+            "",
+        ] {
+            let mut reader = HardcodedReader::new();
+            reader.add_response(PATH_MEM_INFO, text);
+            assert!(MemoryUsage::new(reader).swap().await.is_err());
+        }
+        let mut reader = HardcodedReader::new();
+        reader.add_response(PATH_MEM_INFO, "SwapTotal: 0 kB\nSwapFree: 0 kB");
+        assert_eq!(
+            MemoryUsage::new(reader).swap().await.unwrap(),
+            crate::metrics::memory_usage::SwapStats::default()
+        );
     }
 }
