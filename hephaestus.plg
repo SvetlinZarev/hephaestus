@@ -2,7 +2,7 @@
 <!DOCTYPE PLUGIN [
   <!ENTITY name      "hephaestus">
   <!ENTITY author    "SvetlinZarev">
-  <!ENTITY version   "2026.04.05">
+  <!ENTITY version   "2027.01.01">
   <!ENTITY pluginURL "https://raw.githubusercontent.com/&author;/hephaestus/main/&name;.plg">
   <!ENTITY binaryURL "https://github.com/&author;/hephaestus/releases/latest/download/hephaestus_linux_amd64">
   <!ENTITY pluginDir "/boot/config/plugins/&name;">
@@ -12,6 +12,28 @@
 <PLUGIN name="&name;" author="&author;" version="&version;" pluginURL="&pluginURL;" min="7.0.0">
 
 <CHANGES>
+###2027.01.01
+- Add hardware sensor metrics from /sys/class/hwmon: temperature, voltage, current, fan speed, power, energy, humidity, and frequency
+- Discover sparse CPU IDs without a fixed core limit, preserve actual core labels, and recover from CPU hotplug changes
+- Report idle Docker containers correctly and expose CPU usage as a ratio
+- Correct UPS ratio and voltage metric names, SATA remaining-life interpretation, and NVMe data-unit descriptions
+- Distinguish thermal zones with the same type using the zone_id label
+- Omit failed CPU, RAM, and swap readings instead of reusing stale values; handle RAM and swap failures independently
+- Reject missing, malformed, and overflowing readings instead of reporting fabricated zeros
+- Preserve valid SMART health/error reports and distinguish standby from device access failures
+- Isolate ZFS pool and dataset read failures so healthy datasets remain visible
+- Stop using the UPS low-runtime threshold as a current runtime estimate
+- Add a README covering setup, configuration, metrics, Prometheus, Unraid, and troubleshooting
+
+Metric compatibility: update dashboard and alert queries for these renamed metrics:
+- docker_cpu_usage_percent -> docker_cpu_usage_ratio
+- system_ups_battery_level_percent -> system_ups_battery_level_ratio
+- system_ups_load_percent -> system_ups_load_ratio
+- system_ups_input_voltage -> system_ups_input_voltage_volts
+- system_ups_output_voltage -> system_ups_output_voltage_volts
+
+Ratios use 0.8 for 80 percent. Docker CPU ratios can exceed 1.0 on multiple logical CPUs. The SATA wear-level ratio now represents remaining rated life on a 0-1 scale. Thermal metrics retain the zone type label and add zone_id.
+
 ###2026.04.05
 - Add metrics for linux thermal zones
 - Load config from file instead of looking it up in a directory
