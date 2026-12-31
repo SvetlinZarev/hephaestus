@@ -130,12 +130,16 @@ impl SmartCtl {
                         198 => device.uncorrectable_errors = Some(raw_val),
                         199 => device.crc_errors = Some(raw_val),
 
-                        // SSD Wear Level (Life Remaining %)
-                        // 231: SSD Life Left (Samsung/Kingston)
-                        // 233: Media Wearout Indicator (Intel/Crucial)
-                        // 202: Percentage Lifetime Used
                         231 | 233 | 202 => {
-                            device.wear_level = Some(raw_val as f64);
+                            if let Some(remaining) = sata_life_remaining(attr) {
+                                // Prefer the most conservative remaining-life
+                                // estimate, independent of attribute order.
+                                device.wear_level = Some(
+                                    device
+                                        .wear_level
+                                        .map_or(remaining, |old| old.min(remaining)),
+                                );
+                            }
                         }
                         _ => {}
                     }
@@ -145,6 +149,25 @@ impl SmartCtl {
 
         device
     }
+}
+
+// These IDs are vendor-specific: the raw value can represent erase cycles or
+// other counters rather than a percentage. Require a known attribute name and
+// use its normalized remaining-life value, except for explicit lifetime used.
+fn sata_life_remaining(attr: &Value) -> Option<f64> {
+    let percent = match (attr["id"].as_u64()?, attr["name"].as_str()?) {
+        (231, "SSD_Life_Left")
+        | (233, "Media_Wearout_Indicator")
+        | (
+            202,
+            "Percent_Lifetime_Remain" | "Percent_Lifetime_Remaining" | "Remaining_Lifetime_Perc",
+        ) => attr["value"].as_u64()?,
+        (202, "Percent_Lifetime_Used" | "Percentage_Lifetime_Used") => {
+            100u64.checked_sub(attr["raw"]["value"].as_u64()?)?
+        }
+        _ => return None,
+    };
+    (percent <= 100).then_some(percent as f64 / 100.0)
 }
 
 impl DataSource for SmartCtl {
@@ -258,7 +281,7 @@ mod tests {
                     {"id": 197, "raw": {"value": 1}},
                     {"id": 198, "raw": {"value": 3}},
                     {"id": 199, "raw": {"value": 7}},
-                    {"id": 231, "raw": {"value": 95}},
+                    {"id": 231, "name": "SSD_Life_Left", "value": 95, "raw": {"value": 1234}},
                 ]
             }
         });
@@ -272,7 +295,7 @@ mod tests {
         assert_eq!(result.pending_sectors, Some(1));
         assert_eq!(result.uncorrectable_errors, Some(3));
         assert_eq!(result.crc_errors, Some(7));
-        assert_eq!(result.wear_level, Some(95.0));
+        assert_eq!(result.wear_level, Some(0.95));
     }
 
     #[test]
@@ -327,18 +350,80 @@ mod tests {
     #[test]
     fn test_parse_sata_wear_level_multiple_ids() {
         let smart = SmartCtl::new();
-        // IDs 202, 231, 233 all map to wear_level — last one wins
+        // All recognized attributes represent remaining life. Choose the
+        // lowest estimate, not whichever attribute happened to appear last.
         let json = json!({
             "ata_smart_attributes": {
                 "table": [
-                    {"id": 202, "raw": {"value": 80}},
-                    {"id": 233, "raw": {"value": 90}},
+                    {"id": 202, "name": "Percent_Lifetime_Remain", "value": 80, "raw": {"value": 20}},
+                    {"id": 233, "name": "Media_Wearout_Indicator", "value": 90, "raw": {"value": 999}},
                 ]
             }
         });
 
         let result = smart.parse_sata(test_device(), &json);
-        assert_eq!(result.wear_level, Some(90.0));
+        assert_eq!(result.wear_level, Some(0.8));
+        let mut reversed = json.clone();
+        reversed["ata_smart_attributes"]["table"]
+            .as_array_mut()
+            .unwrap()
+            .reverse();
+        assert_eq!(
+            smart.parse_sata(test_device(), &reversed).wear_level,
+            Some(0.8)
+        );
+    }
+
+    #[test]
+    fn test_parse_sata_remaining_life_uses_normalized_value() {
+        let smart = SmartCtl::new();
+        for (id, name) in [
+            (231, "SSD_Life_Left"),
+            (233, "Media_Wearout_Indicator"),
+            (202, "Percent_Lifetime_Remain"),
+        ] {
+            for percent in [0, 80, 100] {
+                let json = json!({"ata_smart_attributes": {"table": [
+                    {"id": id, "name": name, "value": percent, "raw": {"value": 987654}}
+                ]}});
+                assert_eq!(
+                    smart.parse_sata(test_device(), &json).wear_level,
+                    Some(percent as f64 / 100.0)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_sata_lifetime_used_is_inverted() {
+        let smart = SmartCtl::new();
+        for (used, remaining) in [(0, 1.0), (20, 0.8), (100, 0.0)] {
+            let json = json!({"ata_smart_attributes": {"table": [
+                {"id": 202, "name": "Percent_Lifetime_Used", "raw": {"value": used}}
+            ]}});
+            assert_eq!(
+                smart.parse_sata(test_device(), &json).wear_level,
+                Some(remaining)
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_sata_unknown_or_invalid_life_is_omitted() {
+        let smart = SmartCtl::new();
+        for attr in [
+            json!({"id": 231, "raw": {"value": 95}}),
+            json!({"id": 231, "name": "Unknown_Attribute", "value": 95}),
+            json!({"id": 233, "name": "Media_Wearout_Indicator", "raw": {"value": 95}}),
+            json!({"id": 231, "name": "SSD_Life_Left", "value": 101}),
+            json!({"id": 231, "name": "SSD_Life_Left", "value": -1}),
+            json!({"id": 231, "name": "SSD_Life_Left", "value": "invalid"}),
+            json!({"id": 202, "name": "Percent_Lifetime_Used", "raw": {"value": 101}}),
+            json!({"id": 202, "name": "Percent_Lifetime_Used"}),
+        ] {
+            let json = json!({"ata_smart_attributes": {"table": [attr]}});
+            assert!(smart.parse_sata(test_device(), &json).wear_level.is_none());
+        }
     }
 
     #[test]
