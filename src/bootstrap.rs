@@ -45,6 +45,10 @@ pub fn init_collectors(
     let thermal = metrics::thermal::Thermal::new(config.collector.thermal.clone(), data_source);
     collectors.push(thermal.register(registry)?);
 
+    let data_source = datasource::hwmon::Hwmon::new(TokioReader::new());
+    let hwmon = metrics::hwmon::Hwmon::new(config.collector.hwmon.clone(), data_source);
+    collectors.push(hwmon.register(registry)?);
+
     let data_source = datasource::nut::Nut::new(config.datasource.nut.clone())?;
     let ups = metrics::ups::Ups::new(config.collector.ups.clone(), data_source);
     collectors.push(ups.register(registry)?);
