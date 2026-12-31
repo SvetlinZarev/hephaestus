@@ -72,20 +72,20 @@ impl Metrics {
         )?;
 
         let battery_level = Desc::new(
-            "system_ups_battery_level_percent".into(),
-            "Battery charge level".into(),
+            "system_ups_battery_level_ratio".into(),
+            "Battery charge ratio (1.0 is fully charged)".into(),
             labels.clone(),
             HashMap::new(),
         )?;
         let input_voltage = Desc::new(
-            "system_ups_input_voltage".into(),
-            "Input line voltage".into(),
+            "system_ups_input_voltage_volts".into(),
+            "Input line voltage in volts".into(),
             labels.clone(),
             HashMap::new(),
         )?;
         let output_voltage = Desc::new(
-            "system_ups_output_voltage".into(),
-            "Output line voltage".into(),
+            "system_ups_output_voltage_volts".into(),
+            "Output line voltage in volts".into(),
             labels.clone(),
             HashMap::new(),
         )?;
@@ -114,8 +114,8 @@ impl Metrics {
             HashMap::new(),
         )?;
         let load = Desc::new(
-            "system_ups_load_percent".into(),
-            "UPS load percentage".into(),
+            "system_ups_load_ratio".into(),
+            "UPS load ratio (1.0 is full rated load)".into(),
             labels,
             HashMap::new(),
         )?;
@@ -283,5 +283,60 @@ where
             .update_if(stats, |old, new| old.timestamp < new.timestamp);
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prometheus::TextEncoder;
+
+    struct Source;
+    impl DataSource for Source {
+        async fn ups_stats(&self) -> anyhow::Result<UpsStats> {
+            Ok(UpsStats {
+                timestamp: Instant::now(),
+                devices: vec![UpsDeviceStats {
+                    device_name: "test".into(),
+                    estimated_runtime: Some(120.0),
+                    battery_level: Some(0.85),
+                    load: Some(0.25),
+                    input_voltage: Some(230.0),
+                    output_voltage: Some(229.0),
+                    nominal_apparent_power: Some(1000.0),
+                    nominal_real_power: Some(600.0),
+                    apparent_power: Some(250.0),
+                    real_power: Some(150.0),
+                }],
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ups_metric_names_match_units_and_values() {
+        let registry = Registry::new();
+        let collector = Ups::new(Config::default(), Source)
+            .register(&registry)
+            .unwrap();
+        collector.collect().await.unwrap();
+        let families = registry.gather();
+        let text = TextEncoder::new().encode_to_string(&families).unwrap();
+        for (name, value) in [
+            ("system_ups_battery_level_ratio", "0.85"),
+            ("system_ups_load_ratio", "0.25"),
+            ("system_ups_input_voltage_volts", "230"),
+            ("system_ups_output_voltage_volts", "229"),
+            ("system_ups_runtime_seconds", "120"),
+            ("system_ups_real_power_watts", "150"),
+            ("system_ups_apparent_power_va", "250"),
+        ] {
+            assert!(text.contains(&format!("{name}{{ups=\"test\"}} {value}\n")));
+        }
+        assert!(!text.contains("system_ups_battery_level_percent"));
+        assert!(!text.contains("system_ups_load_percent"));
+        assert!(!families.iter().any(|family| matches!(
+            family.name(),
+            "system_ups_input_voltage" | "system_ups_output_voltage"
+        )));
     }
 }
