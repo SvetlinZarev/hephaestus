@@ -40,14 +40,18 @@ where
 
             let mut stats = stats.split_whitespace();
 
-            let bytes_received = stats.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-            let packets_received = stats.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-
-            // Skip remaining 6 receive columns (errs, drop, fifo, frame, compressed, multicast)
-            stats.nth(5);
-
-            let bytes_sent = stats.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-            let packets_sent = stats.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let values = (|| {
+                let bytes_received = stats.next()?.parse::<u64>().ok()?;
+                let packets_received = stats.next()?.parse::<u64>().ok()?;
+                stats.nth(5)?; // remaining six receive columns
+                let bytes_sent = stats.next()?.parse::<u64>().ok()?;
+                let packets_sent = stats.next()?.parse::<u64>().ok()?;
+                Some((bytes_received, packets_received, bytes_sent, packets_sent))
+            })();
+            let Some((bytes_received, packets_received, bytes_sent, packets_sent)) = values else {
+                tracing::debug!(interface=%iface.trim(), "Skipping network IO: invalid or missing counters");
+                continue;
+            };
 
             interfaces.push(InterfaceStats {
                 interface: iface.trim().to_string(),
@@ -107,5 +111,24 @@ wlp2s0:       0       0    0    0    0     0          0         0        0      
         assert_eq!(nio.interfaces[2].packets_received, 0);
         assert_eq!(nio.interfaces[2].bytes_sent, 0);
         assert_eq!(nio.interfaces[2].packets_sent, 0);
+    }
+
+    #[tokio::test]
+    async fn test_invalid_network_rows_are_skipped_without_hiding_valid_zeroes() {
+        for bad in [
+            "bad: invalid 0 0 0 0 0 0 0 0 0",
+            "bad: 0 0 0 0 0 0 0 0 0",
+            "bad: 0 0 0 0 0 0 0 0 18446744073709551616 0",
+        ] {
+            let mut reader = HardcodedReader::new();
+            reader.add_response(
+                PATH_NET_DEV,
+                format!("header\nheader\n{bad}\ngood: 0 0 0 0 0 0 0 0 0 0\n"),
+            );
+            let stats = NetworkIo::new(reader).network_io().await.unwrap();
+            assert_eq!(stats.interfaces.len(), 1);
+            assert_eq!(stats.interfaces[0].interface, "good");
+            assert_eq!(stats.interfaces[0].bytes_sent, 0);
+        }
     }
 }
