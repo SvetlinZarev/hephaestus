@@ -48,33 +48,28 @@ where
             }
 
             // Column 3: Reads Completed
-            let read_ops = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-
-            // Column 4: Reads Merged (skip)
-            parts.next();
-
-            // Column 5: Sectors Read -> Bytes
-            let sectors_read = parts
-                .next()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0);
-            let bytes_read = sectors_read * KERNEL_SECTOR_SIZE;
-
-            // Column 6: Time spent reading (skip)
-            parts.next();
-
-            // Column 7: Writes Completed
-            let write_ops = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-
-            // Column 8: Writes Merged (skip)
-            parts.next();
-
-            // Column 9: Sectors Written -> Bytes
-            let sectors_written = parts
-                .next()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0);
-            let bytes_written = sectors_written * KERNEL_SECTOR_SIZE;
+            let values = (|| {
+                let read_ops = parts.next()?.parse::<u64>().ok()?;
+                parts.next()?; // reads merged
+                let bytes_read = parts
+                    .next()?
+                    .parse::<u64>()
+                    .ok()?
+                    .checked_mul(KERNEL_SECTOR_SIZE)?;
+                parts.next()?; // read time
+                let write_ops = parts.next()?.parse::<u64>().ok()?;
+                parts.next()?; // writes merged
+                let bytes_written = parts
+                    .next()?
+                    .parse::<u64>()
+                    .ok()?
+                    .checked_mul(KERNEL_SECTOR_SIZE)?;
+                Some((read_ops, bytes_read, write_ops, bytes_written))
+            })();
+            let Some((read_ops, bytes_read, write_ops, bytes_written)) = values else {
+                tracing::debug!(device, "Skipping disk IO: invalid or missing counters");
+                continue;
+            };
 
             disks.push(DeviceIoStats {
                 device_name: device.to_string(),
@@ -138,5 +133,22 @@ mod tests {
         assert_eq!(3553498624, stats.disks[3].bytes_read);
         assert_eq!(1609, stats.disks[3].write_ops);
         assert_eq!(90130, stats.disks[3].read_ops);
+    }
+
+    #[tokio::test]
+    async fn test_invalid_disk_rows_are_skipped_without_hiding_valid_zeroes() {
+        for bad in [
+            "8 0 sda invalid",
+            "8 0 sda 1 0 1 0 1 0",
+            "8 0 sda 1 0 18446744073709551615 0 1 0 1",
+            "8 0 sda 1 0 1 0 invalid 0 1",
+        ] {
+            let mut reader = HardcodedReader::new();
+            reader.add_response(PATH_DISK_STATS, format!("{bad}\n8 1 sdb 0 0 0 0 0 0 0\n"));
+            let stats = DiskIo::new(reader).disk_io().await.unwrap();
+            assert_eq!(stats.disks.len(), 1);
+            assert_eq!(stats.disks[0].device_name, "sdb");
+            assert_eq!(stats.disks[0].bytes_read, 0);
+        }
     }
 }
