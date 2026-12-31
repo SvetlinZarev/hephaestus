@@ -118,8 +118,9 @@ fn cpu_usage(
         return (None, Some(current));
     };
 
-    if current.total <= previous.total || current.system <= previous.system {
-        // most probably, the container has been restarted
+    if current.total < previous.total || current.system <= previous.system {
+        // A decreasing container counter indicates a restart. An unchanged
+        // container counter is valid idle usage, provided system time advanced.
         return (None, Some(current));
     }
 
@@ -127,10 +128,7 @@ fn cpu_usage(
     let cpu_delta = (current.total - previous.total) as f64;
     let sys_delta = (current.system - previous.system) as f64;
 
-    let mut usage = 0.0;
-    if sys_delta > 0.0 && cpu_delta > 0.0 {
-        usage = (cpu_delta / sys_delta) * cpus;
-    }
+    let usage = (cpu_delta / sys_delta) * cpus;
 
     if usage > cpus {
         return (None, Some(current));
@@ -240,7 +238,7 @@ mod tests {
 
     #[test]
     fn test_cpu_usage_container_restart() {
-        // current.total <= previous.total indicates restart
+        // current.total < previous.total indicates restart
         let stats = make_cpu_stats(500, 10_000_000, 4);
         let mut prev = HashMap::new();
         prev.insert(
@@ -294,9 +292,45 @@ mod tests {
         );
 
         let (usage, measurement) = cpu_usage("test", Some(&stats), &prev);
-        // current.total == previous.total triggers restart detection
+        // No system time elapsed, so usage cannot be calculated.
         assert!(usage.is_none());
         assert!(measurement.is_some());
+    }
+
+    #[test]
+    fn test_cpu_usage_idle_container() {
+        let stats = make_cpu_stats(1_000_000, 10_000_000, 4);
+        let prev = HashMap::from([(
+            "test".to_string(),
+            CpuStats {
+                total: 1_000_000,
+                system: 5_000_000,
+            },
+        )]);
+
+        let (usage, measurement) = cpu_usage("test", Some(&stats), &prev);
+        assert_eq!(usage, Some(0.0));
+        let measurement = measurement.unwrap();
+        assert_eq!(measurement.total, 1_000_000);
+        assert_eq!(measurement.system, 10_000_000);
+    }
+
+    #[test]
+    fn test_cpu_usage_system_counter_does_not_advance() {
+        let prev = HashMap::from([(
+            "test".to_string(),
+            CpuStats {
+                total: 1_000_000,
+                system: 5_000_000,
+            },
+        )]);
+
+        for system in [5_000_000, 4_000_000] {
+            let stats = make_cpu_stats(2_000_000, system, 4);
+            let (usage, measurement) = cpu_usage("test", Some(&stats), &prev);
+            assert!(usage.is_none());
+            assert_eq!(measurement.unwrap().system, system);
+        }
     }
 
     #[test]
