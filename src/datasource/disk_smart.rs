@@ -2,6 +2,7 @@ use crate::metrics::disk_smart::{DataSource, Device, DiskSmartStats, NvmeDevice,
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use serde_json::Value;
+use std::process::Output;
 use tokio::process::Command;
 use tokio::time::Instant;
 
@@ -26,7 +27,8 @@ impl SmartCtl {
             .output()
             .await?;
 
-        let json: Value = serde_json::from_slice(&output.stdout)?;
+        let json = smartctl_json(&output)?;
+        check_smartctl_status(&output)?;
         let mut paths = Vec::new();
 
         if let Some(devices) = json["devices"].as_array() {
@@ -47,19 +49,26 @@ impl SmartCtl {
             .output()
             .await?;
 
-        // Check exit code 2 (skipped due to standby/sleep)
-        if !output.status.success() && output.status.code() == Some(2) {
+        self.parse_device_output(path, &output)
+    }
+
+    fn parse_device_output(
+        &self,
+        path: &str,
+        output: &Output,
+    ) -> anyhow::Result<Option<DeviceReport>> {
+        let json = smartctl_json(output)?;
+        // Status 2 alone also means open/identify failure. Only consider it
+        // standby when smartctl explicitly reports a low-power mode in JSON.
+        if output.status.code() == Some(2)
+            && matches!(
+                json["power_mode"]["name"].as_str(),
+                Some("STANDBY" | "STANDBY_Y" | "SLEEP")
+            )
+        {
             return Ok(None);
         }
-
-        if !output.status.success() {
-            return Err(anyhow::anyhow!(
-                "smartctl failed with status: {:?}",
-                output.status
-            ));
-        }
-
-        let json: Value = serde_json::from_slice(&output.stdout)?;
+        check_smartctl_status(output)?;
         let info = Device {
             device: path.to_string(),
             model: json["model_name"].as_str().unwrap_or("Unknown").to_string(),
@@ -106,10 +115,11 @@ impl SmartCtl {
         if let Some(table) = json["ata_smart_attributes"]["table"].as_array() {
             for attr in table {
                 if let Some(id) = attr["id"].as_u64() {
-                    let raw_val = attr["raw"]["value"].as_u64().unwrap_or(0);
+                    let raw_val = attr["raw"]["value"].as_u64();
                     match id {
                         // Temperature Attributes (194: Temperature_Celsius, 190: Airflow_Temperature)
                         194 | 190 => {
+                            let Some(raw_val) = raw_val else { continue };
                             // Bits 0-7: Current Temperature
                             device.temperature = Some((raw_val & 0xFF) as f64);
 
@@ -121,14 +131,14 @@ impl SmartCtl {
                             }
                         }
 
-                        4 => device.start_stop_count = Some(raw_val),
-                        5 => device.reallocated_sectors = Some(raw_val),
-                        9 => device.power_on_hours = Some(raw_val),
-                        12 => device.power_cycle_count = Some(raw_val),
-                        193 => device.load_cycle_count = Some(raw_val),
-                        197 => device.pending_sectors = Some(raw_val),
-                        198 => device.uncorrectable_errors = Some(raw_val),
-                        199 => device.crc_errors = Some(raw_val),
+                        4 => device.start_stop_count = raw_val,
+                        5 => device.reallocated_sectors = raw_val,
+                        9 => device.power_on_hours = raw_val,
+                        12 => device.power_cycle_count = raw_val,
+                        193 => device.load_cycle_count = raw_val,
+                        197 => device.pending_sectors = raw_val,
+                        198 => device.uncorrectable_errors = raw_val,
+                        199 => device.crc_errors = raw_val,
 
                         231 | 233 | 202 => {
                             if let Some(remaining) = sata_life_remaining(attr) {
@@ -149,6 +159,38 @@ impl SmartCtl {
 
         device
     }
+}
+
+fn smartctl_json(output: &Output) -> anyhow::Result<Value> {
+    anyhow::ensure!(
+        output.status.code().is_some(),
+        "smartctl terminated without an exit code"
+    );
+    let json: Value = serde_json::from_slice(&output.stdout)?;
+    anyhow::ensure!(json.is_object(), "Invalid smartctl JSON response");
+    Ok(json)
+}
+
+fn check_smartctl_status(output: &Output) -> anyhow::Result<()> {
+    let status = output
+        .status
+        .code()
+        .ok_or_else(|| anyhow::anyhow!("smartctl terminated without an exit code"))?;
+    // Bits 0/1 indicate argument or open/identify errors. Bit 2 can indicate
+    // a failed optional command or checksum; bits 3-7 describe disk health or
+    // recorded errors. Their valid, possibly partial data must remain usable.
+    anyhow::ensure!(
+        status & 0b11 == 0,
+        "smartctl failed with status {status}: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    if status != 0 {
+        tracing::debug!(
+            status,
+            "smartctl reported health or partial-command errors; using available data"
+        );
+    }
+    Ok(())
 }
 
 // These IDs are vendor-specific: the raw value can represent erase cycles or
@@ -216,6 +258,118 @@ mod tests {
             model: "TestModel".to_string(),
             serial_number: "SN123".to_string(),
         }
+    }
+
+    fn output(status: i32, json: Value) -> Output {
+        use std::os::unix::process::ExitStatusExt;
+        Output {
+            status: std::process::ExitStatus::from_raw(status << 8),
+            stdout: serde_json::to_vec(&json).unwrap(),
+            stderr: b"fixture error".to_vec(),
+        }
+    }
+
+    #[test]
+    fn test_smartctl_health_and_partial_command_bits_preserve_data() {
+        let smart = SmartCtl::new();
+        for status in [0, 4, 8, 16, 32, 64, 128, 248, 252] {
+            let response = output(
+                status,
+                json!({"device": {"type": "nvme"}, "nvme_smart_health_information_log": {"temperature": 42, "media_errors": 1}}),
+            );
+            let Some(DeviceReport::Nvme(device)) =
+                smart.parse_device_output("/dev/test", &response).unwrap()
+            else {
+                panic!("NVMe report discarded")
+            };
+            assert_eq!(device.temperature, Some(42.0));
+            assert_eq!(device.media_errors, Some(1));
+        }
+    }
+
+    #[test]
+    fn test_smartctl_standby_is_distinct_from_access_failure() {
+        let smart = SmartCtl::new();
+        for mode in ["STANDBY", "STANDBY_Y", "SLEEP"] {
+            assert!(
+                smart
+                    .parse_device_output(
+                        "/dev/test",
+                        &output(2, json!({"power_mode": {"name": mode}}))
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        for status in [1, 2, 3, 9, 10] {
+            assert!(
+                smart
+                    .parse_device_output(
+                        "/dev/test",
+                        &output(status, json!({"device": {"type": "nvme"}}))
+                    )
+                    .is_err()
+            );
+        }
+        assert!(
+            smart
+                .parse_device_output(
+                    "/dev/test",
+                    &output(2, json!({"power_mode": {"name": "ACTIVE or IDLE"}}))
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_smartctl_invalid_json_and_signals_are_errors() {
+        use std::os::unix::process::ExitStatusExt;
+        let smart = SmartCtl::new();
+        assert!(
+            smart
+                .parse_device_output("/dev/test", &output(0, json!([])))
+                .is_err()
+        );
+        let mut response = output(0, json!({}));
+        response.stdout = b"invalid".to_vec();
+        assert!(smart.parse_device_output("/dev/test", &response).is_err());
+        response = output(0, json!({}));
+        response.status = std::process::ExitStatus::from_raw(9);
+        assert!(smart.parse_device_output("/dev/test", &response).is_err());
+        assert!(check_smartctl_status(&output(2, json!({}))).is_err());
+    }
+
+    #[test]
+    fn test_sata_missing_or_invalid_raw_values_are_not_zero() {
+        let smart = SmartCtl::new();
+        for raw in [Value::Null, json!("invalid"), json!(-1)] {
+            let attributes = [4, 5, 9, 12, 193, 197, 198, 199, 194]
+                .map(|id| json!({"id": id, "raw": {"value": raw}}));
+            let device = smart.parse_sata(
+                test_device(),
+                &json!({"ata_smart_attributes": {"table": attributes}}),
+            );
+            assert!(device.temperature.is_none());
+            assert!(
+                [
+                    device.start_stop_count,
+                    device.reallocated_sectors,
+                    device.power_on_hours,
+                    device.power_cycle_count,
+                    device.load_cycle_count,
+                    device.pending_sectors,
+                    device.uncorrectable_errors,
+                    device.crc_errors
+                ]
+                .iter()
+                .all(Option::is_none)
+            );
+        }
+        let device = smart.parse_sata(
+            test_device(),
+            &json!({"ata_smart_attributes": {"table": [{"id": 5, "raw": {"value": 0}}]}}),
+        );
+        assert_eq!(device.reallocated_sectors, Some(0));
     }
 
     #[test]
