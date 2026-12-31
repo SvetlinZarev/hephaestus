@@ -120,8 +120,7 @@ impl Nut {
                 .find_map(|&key| params.get(key).and_then(|v| v.parse::<f64>().ok()))
         };
 
-        let estimated_runtime = find(&["battery.runtime", "battery.runtime.low"]);
-
+        let estimated_runtime = find(&["battery.runtime"]);
         let battery_level =
             find(&["battery.charge", "battery.level", "battery.charge.approx"]).map(as_percents);
 
@@ -296,6 +295,25 @@ mod tests {
         let stats = nut.collect_device_parameters("myups".to_string(), params);
         assert!((stats.battery_level.unwrap() - 0.9).abs() < f64::EPSILON);
         assert!((stats.load.unwrap() - 0.3).abs() < f64::EPSILON);
-        assert_eq!(stats.estimated_runtime, Some(600.0));
+        assert!(stats.estimated_runtime.is_none());
+    }
+
+    #[test]
+    fn test_runtime_never_uses_low_threshold() {
+        let nut = create_nut_instance();
+        for (runtime, expected) in [
+            (None, None),
+            (Some("invalid"), None),
+            (Some("0"), Some(0.0)),
+            (Some("1200"), Some(1200.0)),
+        ] {
+            let mut params =
+                HashMap::from([("battery.runtime.low".to_string(), "600".to_string())]);
+            if let Some(runtime) = runtime {
+                params.insert("battery.runtime".to_string(), runtime.to_string());
+            }
+            let stats = nut.collect_device_parameters("myups".to_string(), params);
+            assert_eq!(stats.estimated_runtime, expected);
+        }
     }
 }
