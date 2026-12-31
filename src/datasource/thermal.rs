@@ -53,6 +53,7 @@ where
             };
 
             zones.push(ThermalZoneStats {
+                zone_id: entry.name,
                 zone_type,
                 temp_celsius: millidegrees as f64 / 1000.0,
             });
@@ -98,6 +99,7 @@ mod tests {
             .find(|z| z.zone_type == "x86_pkg_temp")
             .unwrap();
         assert!((z0.temp_celsius - 52.0).abs() < f64::EPSILON);
+        assert_eq!(z0.zone_id, "thermal_zone0");
 
         let z1 = stats
             .zones
@@ -105,6 +107,7 @@ mod tests {
             .find(|z| z.zone_type == "acpitz")
             .unwrap();
         assert!((z1.temp_celsius - 41.5).abs() < f64::EPSILON);
+        assert_eq!(z1.zone_id, "thermal_zone1");
     }
 
     #[tokio::test]

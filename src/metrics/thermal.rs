@@ -21,6 +21,7 @@ impl Default for Config {
 
 #[derive(Debug, Clone)]
 pub struct ThermalZoneStats {
+    pub zone_id: String,
     pub zone_type: String,
     pub temp_celsius: f64,
 }
@@ -48,7 +49,7 @@ impl Metrics {
             temp: Desc::new(
                 "system_thermal_zone_celsius".into(),
                 "Current temperature of the thermal zone".into(),
-                vec!["zone".into()],
+                vec!["zone".into(), "zone_id".into()],
                 HashMap::new(),
             )?,
         })
@@ -65,7 +66,7 @@ impl prometheus::core::Collector for Metrics {
             .read(|stats| {
                 let mut families = Vec::new();
                 for zone in &stats.zones {
-                    let l = into_labels(&[("zone", &zone.zone_type)]);
+                    let l = into_labels(&[("zone", &zone.zone_type), ("zone_id", &zone.zone_id)]);
                     maybe_gauge(&mut families, &self.temp, &l, Some(zone.temp_celsius));
                 }
                 families
@@ -146,5 +147,37 @@ where
             .update_if(stats, |old, new| old.timestamp < new.timestamp);
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::datasource::tests::HardcodedReader;
+    use crate::datasource::thermal::Thermal as SysfsThermal;
+    use prometheus::TextEncoder;
+
+    #[tokio::test]
+    async fn test_same_type_zones_have_distinct_metric_identities() {
+        let mut reader = HardcodedReader::new();
+        for (id, temp) in [("thermal_zone0", "42000"), ("thermal_zone1", "43000")] {
+            reader.add_response(format!("/sys/class/thermal/{id}/type"), "acpitz");
+            reader.add_response(format!("/sys/class/thermal/{id}/temp"), temp);
+        }
+        let registry = Registry::new();
+        let collector = Thermal::new(Config::default(), SysfsThermal::new(reader))
+            .register(&registry)
+            .unwrap();
+        collector.collect().await.unwrap();
+        let families = registry.gather();
+        assert_eq!(families.len(), 1);
+        assert_eq!(families[0].get_metric().len(), 2);
+        let text = TextEncoder::new().encode_to_string(&families).unwrap();
+        assert!(text.contains(
+            "system_thermal_zone_celsius{zone=\"acpitz\",zone_id=\"thermal_zone0\"} 42\n"
+        ));
+        assert!(text.contains(
+            "system_thermal_zone_celsius{zone=\"acpitz\",zone_id=\"thermal_zone1\"} 43\n"
+        ));
     }
 }
