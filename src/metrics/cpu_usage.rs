@@ -1,8 +1,13 @@
 use crate::domain::{Collector, Metric};
 
 use crate::metrics::no_operation::NoOpCollector;
-use prometheus::{Gauge, GaugeVec, Opts, Registry};
+use crate::metrics::util::{Measurement, into_labels, maybe_gauge};
+use prometheus::Registry;
+use prometheus::core::Desc;
+use prometheus::proto::MetricFamily;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use tokio::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -73,94 +78,140 @@ where
             return Ok(Box::new(NoOpCollector::new()));
         }
 
-        let metrics = Metrics::register(registry)?;
-        Ok(Box::new(CpuUsageCollector::new(metrics, self.data_source)))
+        let collector = CpuUsageCollector {
+            measurement: Measurement::new(),
+            data_source: self.data_source,
+        };
+        registry.register(Box::new(Metrics::new(collector.measurement.clone())?))?;
+        Ok(Box::new(collector))
     }
 }
 
 #[derive(Clone)]
 struct Metrics {
-    total_usage: Gauge,
-    total_breakdown: GaugeVec, // Labels: ["type"]
-
-    // Per-core metrics
-    core_usage: GaugeVec,     // Labels: ["core"]
-    core_breakdown: GaugeVec, // Labels: ["core", "type"]
+    state: Measurement<CpuUsageSnapshot>,
+    total_usage: Desc,
+    total_breakdown: Desc,
+    core_usage: Desc,
+    core_breakdown: Desc,
 }
 
 impl Metrics {
-    fn register(registry: &Registry) -> anyhow::Result<Self> {
-        let total_usage = Gauge::new("system_cpu_usage_ratio", "Overall CPU usage ratio")?;
-        registry.register(Box::new(total_usage.clone()))?;
-
-        let total_breakdown = GaugeVec::new(
-            Opts::new(
-                "system_cpu_time_type_ratio",
-                "Overall CPU time breakdown by type",
-            ),
-            &["type"],
-        )?;
-        registry.register(Box::new(total_breakdown.clone()))?;
-
-        let core_usage = GaugeVec::new(
-            Opts::new("system_cpu_core_usage_ratio", "Per-core CPU usage ratio"),
-            &["core"],
-        )?;
-        registry.register(Box::new(core_usage.clone()))?;
-
-        let core_breakdown = GaugeVec::new(
-            Opts::new(
-                "system_cpu_core_time_type_ratio",
-                "Per-core CPU time breakdown by type",
-            ),
-            &["core", "type"],
-        )?;
-        registry.register(Box::new(core_breakdown.clone()))?;
-
+    fn new(state: Measurement<CpuUsageSnapshot>) -> anyhow::Result<Self> {
         Ok(Self {
-            total_usage,
-            total_breakdown,
-            core_usage,
-            core_breakdown,
+            state,
+            total_usage: Desc::new(
+                "system_cpu_usage_ratio".into(),
+                "Overall CPU usage ratio".into(),
+                vec![],
+                HashMap::new(),
+            )?,
+            total_breakdown: Desc::new(
+                "system_cpu_time_type_ratio".into(),
+                "Overall CPU time breakdown by type".into(),
+                vec!["type".into()],
+                HashMap::new(),
+            )?,
+            core_usage: Desc::new(
+                "system_cpu_core_usage_ratio".into(),
+                "Per-core CPU usage ratio".into(),
+                vec!["core".into()],
+                HashMap::new(),
+            )?,
+            core_breakdown: Desc::new(
+                "system_cpu_core_time_type_ratio".into(),
+                "Per-core CPU time breakdown by type".into(),
+                vec!["core".into(), "type".into()],
+                HashMap::new(),
+            )?,
         })
     }
-}
-struct CpuUsageCollector<T> {
-    metrics: Metrics,
-    data_source: T,
-}
 
-impl<T> CpuUsageCollector<T>
-where
-    T: DataSource + Send + Sync + 'static,
-{
-    fn new(metrics: Metrics, data_source: T) -> Self {
-        Self {
-            metrics,
-            data_source,
+    fn append_breakdown(
+        families: &mut Vec<MetricFamily>,
+        desc: &Desc,
+        stats: &CoreStats,
+        core: Option<&str>,
+    ) {
+        for (time_type, value) in [
+            ("user", stats.user),
+            ("nice", stats.nice),
+            ("system", stats.system),
+            ("idle", stats.idle),
+            ("iowait", stats.iowait),
+            ("irq", stats.irq),
+            ("softirq", stats.softirq),
+            ("steal", stats.steal),
+            ("guest", stats.guest),
+            ("guest_nice", stats.guest_nice),
+        ] {
+            let labels = if let Some(core) = core {
+                into_labels(&[("core", core), ("type", time_type)])
+            } else {
+                into_labels(&[("type", time_type)])
+            };
+            maybe_gauge(families, desc, &labels, Some(value));
         }
     }
+}
 
-    fn update_gauge(&self, gauge_vec: &GaugeVec, stats: &CoreStats, core_label: Option<&str>) {
-        let set_val = |time_type: &str, value: f64| {
-            if let Some(core) = core_label {
-                gauge_vec.with_label_values(&[core, time_type]).set(value);
-            } else {
-                gauge_vec.with_label_values(&[time_type]).set(value);
-            }
-        };
-
-        set_val("user", stats.user);
-        set_val("nice", stats.nice);
-        set_val("system", stats.system);
-        set_val("idle", stats.idle);
-        set_val("iowait", stats.iowait);
-        set_val("irq", stats.irq);
-        set_val("softirq", stats.softirq);
-        set_val("steal", stats.steal);
-        set_val("guest", stats.guest);
-        set_val("guest_nice", stats.guest_nice);
+impl prometheus::core::Collector for Metrics {
+    fn desc(&self) -> Vec<&Desc> {
+        vec![
+            &self.total_usage,
+            &self.total_breakdown,
+            &self.core_usage,
+            &self.core_breakdown,
+        ]
     }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        self.state
+            .read(|snapshot| {
+                let stats = &snapshot.stats;
+                let mut families = Vec::new();
+                maybe_gauge(
+                    &mut families,
+                    &self.total_usage,
+                    &[],
+                    Some(stats.total_usage),
+                );
+                Self::append_breakdown(
+                    &mut families,
+                    &self.total_breakdown,
+                    &stats.total_breakdown,
+                    None,
+                );
+                for core in &stats.cores {
+                    let id = core.core.to_string();
+                    let labels = into_labels(&[("core", &id)]);
+                    maybe_gauge(
+                        &mut families,
+                        &self.core_usage,
+                        &labels,
+                        Some(core.total_usage),
+                    );
+                    Self::append_breakdown(
+                        &mut families,
+                        &self.core_breakdown,
+                        &core.breakdown,
+                        Some(&id),
+                    );
+                }
+                families
+            })
+            .unwrap_or_default()
+    }
+}
+
+struct CpuUsageSnapshot {
+    timestamp: Instant,
+    stats: CpuUsageStats,
+}
+
+struct CpuUsageCollector<T> {
+    measurement: Measurement<CpuUsageSnapshot>,
+    data_source: T,
 }
 
 #[async_trait::async_trait]
@@ -170,29 +221,18 @@ where
 {
     #[tracing::instrument(level = "debug", skip_all)]
     async fn collect(&self) -> anyhow::Result<()> {
-        let stats = self.data_source.cpu_usage().await?;
-
-        self.metrics.total_usage.set(stats.total_usage);
-        self.update_gauge(&self.metrics.total_breakdown, &stats.total_breakdown, None);
-
-        // Removed/offline CPU IDs must not leave stale per-core series behind.
-        self.metrics.core_usage.reset();
-        self.metrics.core_breakdown.reset();
-        for core_stat in stats.cores {
-            let core_label = core_stat.core.to_string();
-
-            self.metrics
-                .core_usage
-                .with_label_values(&[&core_label])
-                .set(core_stat.total_usage);
-
-            self.update_gauge(
-                &self.metrics.core_breakdown,
-                &core_stat.breakdown,
-                Some(&core_label),
-            );
-        }
-
+        let snapshot = self
+            .data_source
+            .cpu_usage()
+            .await
+            .inspect_err(|e| tracing::error!(error=?e, "Failed to collect CPU usage statistics"))
+            .ok()
+            .map(|stats| CpuUsageSnapshot {
+                timestamp: Instant::now(),
+                stats,
+            });
+        self.measurement
+            .update_if(snapshot, |old, new| old.timestamp < new.timestamp);
         Ok(())
     }
 }
@@ -252,5 +292,85 @@ mod tests {
         assert!(!text.contains("system_cpu_core_usage_ratio"));
         assert!(!text.contains("system_cpu_core_time_type_ratio"));
         assert!(text.contains("system_cpu_usage_ratio 0.5\n"));
+    }
+
+    struct FailingSource(AtomicUsize);
+    impl DataSource for FailingSource {
+        async fn cpu_usage(&self) -> anyhow::Result<CpuUsageStats> {
+            anyhow::ensure!(self.0.fetch_add(1, Ordering::SeqCst) != 1, "read failed");
+            let breakdown = CoreStats {
+                user: 0.01,
+                nice: 0.02,
+                system: 0.03,
+                idle: 0.04,
+                iowait: 0.05,
+                irq: 0.06,
+                softirq: 0.07,
+                steal: 0.08,
+                guest: 0.09,
+                guest_nice: 0.1,
+            };
+            Ok(CpuUsageStats {
+                total_usage: 0.5,
+                total_breakdown: breakdown.clone(),
+                cores: vec![CoreUsageStats {
+                    core: 2,
+                    total_usage: 0.5,
+                    breakdown,
+                }],
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cpu_failure_clears_all_metrics_and_recovery_restores_them() {
+        let registry = Registry::new();
+        let collector = CpuUsage::new(Config::default(), FailingSource(AtomicUsize::new(0)))
+            .register(&registry)
+            .unwrap();
+        assert!(registry.gather().is_empty());
+        collector.collect().await.unwrap();
+        let families = registry.gather();
+        assert_eq!(families.len(), 4);
+        let text = TextEncoder::new().encode_to_string(&families).unwrap();
+        for (kind, value) in [
+            ("user", "0.01"),
+            ("nice", "0.02"),
+            ("system", "0.03"),
+            ("idle", "0.04"),
+            ("iowait", "0.05"),
+            ("irq", "0.06"),
+            ("softirq", "0.07"),
+            ("steal", "0.08"),
+            ("guest", "0.09"),
+            ("guest_nice", "0.1"),
+        ] {
+            assert!(text.contains(&format!(
+                "system_cpu_time_type_ratio{{type=\"{kind}\"}} {value}\n"
+            )));
+            assert!(text.contains(&format!(
+                "system_cpu_core_time_type_ratio{{core=\"2\",type=\"{kind}\"}} {value}\n"
+            )));
+        }
+        collector.collect().await.unwrap();
+        assert!(registry.gather().is_empty());
+        collector.collect().await.unwrap();
+        assert_eq!(registry.gather().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn test_disabled_cpu_collector_does_not_read() {
+        struct UnreachableSource;
+        impl DataSource for UnreachableSource {
+            async fn cpu_usage(&self) -> anyhow::Result<CpuUsageStats> {
+                panic!("disabled datasource called")
+            }
+        }
+        let registry = Registry::new();
+        let collector = CpuUsage::new(Config { enabled: false }, UnreachableSource)
+            .register(&registry)
+            .unwrap();
+        collector.collect().await.unwrap();
+        assert!(registry.gather().is_empty());
     }
 }
