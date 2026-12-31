@@ -2,7 +2,7 @@
 <!DOCTYPE PLUGIN [
   <!ENTITY name      "hephaestus">
   <!ENTITY author    "SvetlinZarev">
-  <!ENTITY version   "2027.01.01">
+  <!ENTITY version   "2026.12.31">
   <!ENTITY pluginURL "https://raw.githubusercontent.com/&author;/hephaestus/main/&name;.plg">
   <!ENTITY binaryURL "https://github.com/&author;/hephaestus/releases/latest/download/hephaestus_linux_amd64">
   <!ENTITY pluginDir "/boot/config/plugins/&name;">
@@ -72,7 +72,7 @@ Ratios use 0.8 for 80 percent. Docker CPU ratios can exceed 1.0 on multiple logi
 
 <FILE Name="&pluginDir;/&name;">
 <URL>&binaryURL;</URL>
-<MD5>2604ba3b8087b8eba97376b1ea7aed8f</MD5>
+<MD5>0c009d4d0282633ab802b9a985a6a74f</MD5>
 </FILE>
 
 <FILE Name="/etc/rc.d/rc.&name;" Mode="0755">
