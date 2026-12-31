@@ -116,8 +116,12 @@ impl Nut {
     ) -> UpsDeviceStats {
         let as_percents = |x: f64| -> f64 { x / 100.0 };
         let find = |keys: &[&str]| {
-            keys.iter()
-                .find_map(|&key| params.get(key).and_then(|v| v.parse::<f64>().ok()))
+            keys.iter().find_map(|&key| {
+                params
+                    .get(key)
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+            })
         };
 
         let estimated_runtime = find(&["battery.runtime"]);
@@ -314,6 +318,20 @@ mod tests {
             }
             let stats = nut.collect_device_parameters("myups".to_string(), params);
             assert_eq!(stats.estimated_runtime, expected);
+        }
+    }
+
+    #[test]
+    fn test_invalid_nonfinite_ups_values_are_omitted() {
+        let nut = create_nut_instance();
+        for value in ["invalid", "NaN", "inf", "-inf"] {
+            let params = HashMap::from([
+                ("battery.runtime".to_string(), value.to_string()),
+                ("ups.load".to_string(), value.to_string()),
+            ]);
+            let stats = nut.collect_device_parameters("myups".into(), params);
+            assert!(stats.estimated_runtime.is_none());
+            assert!(stats.load.is_none());
         }
     }
 }
