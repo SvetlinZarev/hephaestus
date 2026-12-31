@@ -1,5 +1,6 @@
 use crate::datasource::Reader;
 use crate::metrics::cpu_usage::{CoreStats, CoreUsageStats, CpuUsageStats, DataSource};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use tokio::time::{Duration, Instant};
 
@@ -22,10 +23,16 @@ const CPU_STATS_COUNT: usize = 10;
 // the kernel includes Guest and Guest_Nice inside User and Nice counters.
 const CPU_TOTAL_COLUMNS: usize = 8;
 
+#[derive(Clone)]
+struct CpuSnapshot {
+    total: [u64; CPU_STATS_COUNT],
+    cores: BTreeMap<usize, [u64; CPU_STATS_COUNT]>,
+}
+
 pub struct CpuUsage<R> {
     reader: R,
     // [user, nice, system, idle, iowait, irq, softirq, steal, guest, guest_nice]
-    measurement: Mutex<Option<(Instant, Vec<[u64; 10]>)>>,
+    measurement: Mutex<Option<(Instant, CpuSnapshot)>>,
 }
 
 impl<R> CpuUsage<R>
@@ -68,25 +75,20 @@ where
 
         let current = make_measurement(&self.reader).await?;
         let now = Instant::now();
-        if previous.len() != current.len() {
-            return Err(anyhow::anyhow!(
-                "Failed to perform CPU usage measurement because of changed core count: previous={}; current={}",
-                previous.len(),
-                current.len()
-            ));
-        }
-
-        let (total_usage, total_breakdown) = calculate_usage(&current[0], &previous[0]);
-        let cores = previous
+        let (total_usage, total_breakdown) = calculate_usage(&current.total, &previous.total);
+        let cores = current
+            .cores
             .iter()
-            .zip(current.iter())
-            .skip(1) // the first element is the "total" CPU usage across all cores
-            .map(|(prev, curr)| calculate_usage(curr, prev))
-            .enumerate()
-            .map(|(core, (total_usage, breakdown))| CoreUsageStats {
-                core,
-                total_usage,
-                breakdown,
+            .filter_map(|(&core, curr)| {
+                // Newly online CPUs need a baseline before reporting a delta.
+                // Match by actual ID, not row order or the number of CPUs.
+                let prev = previous.cores.get(&core)?;
+                let (total_usage, breakdown) = calculate_usage(curr, prev);
+                Some(CoreUsageStats {
+                    core,
+                    total_usage,
+                    breakdown,
+                })
             })
             .collect::<Vec<_>>();
 
@@ -109,24 +111,51 @@ where
     }
 }
 
-async fn make_measurement<R: Reader>(reader: &R) -> anyhow::Result<Vec<[u64; 10]>> {
+async fn make_measurement<R: Reader>(reader: &R) -> anyhow::Result<CpuSnapshot> {
     let content = reader.read_to_string(PATH_PROC_STAT).await?;
-    Ok(parse_proc_stat(&content))
+    parse_proc_stat(&content)
 }
 
-fn parse_proc_stat(content: &str) -> Vec<[u64; 10]> {
-    content
-        .lines()
-        .filter(|l| l.starts_with("cpu"))
-        .map(|line| {
-            let mut vals = [0u64; 10];
-            for (idx, part) in line.split_whitespace().skip(1).take(10).enumerate() {
-                vals[idx] = part.parse::<u64>().unwrap_or(0);
+fn parse_proc_stat(content: &str) -> anyhow::Result<CpuSnapshot> {
+    let mut total = None;
+    let mut cores = BTreeMap::new();
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(name) = parts.next() else { continue };
+        let core = if name == "cpu" {
+            None
+        } else {
+            let Some(id) = name.strip_prefix("cpu") else {
+                continue;
+            };
+
+            if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+                continue;
             }
 
-            vals
-        })
-        .collect()
+            let Ok(core) = id.parse::<usize>() else {
+                continue;
+            };
+
+            Some(core)
+        };
+
+        let mut vals = [0u64; CPU_STATS_COUNT];
+        for (idx, part) in parts.take(CPU_STATS_COUNT).enumerate() {
+            vals[idx] = part.parse::<u64>().unwrap_or(0);
+        }
+        match core {
+            None => total = Some(vals),
+            Some(core) => {
+                cores.insert(core, vals);
+            }
+        }
+    }
+
+    Ok(CpuSnapshot {
+        total: total.ok_or_else(|| anyhow::anyhow!("Missing aggregate CPU statistics"))?,
+        cores,
+    })
 }
 
 fn calculate_usage(curr: &[u64; 10], prev: &[u64; 10]) -> (f64, CoreStats) {
@@ -177,20 +206,20 @@ intr 123456 789
 ctxt 987654
 "#;
 
-        let result = parse_proc_stat(content);
-        assert_eq!(result.len(), 3);
+        let result = parse_proc_stat(content).unwrap();
+        assert_eq!(result.cores.len(), 2);
 
         // Values: user nice system idle iowait irq softirq steal guest guest_nice
         assert_eq!(
-            result[0],
+            result.total,
             [1100, 200, 300, 400, 500, 600, 700, 800, 900, 1000]
         );
         assert_eq!(
-            result[1],
+            result.cores[&0],
             [600, 100, 150, 200, 250, 300, 350, 400, 450, 500]
         );
         assert_eq!(
-            result[2],
+            result.cores[&1],
             [500, 100, 150, 200, 250, 300, 350, 400, 450, 500]
         );
     }
@@ -204,10 +233,108 @@ cpu0 20 20 20 20 20 20 20 20 20 20
 
 "#;
 
-        let result = parse_proc_stat(content);
-        assert_eq!(result.len(), 2);
-        assert_eq!(result[0][0], 10);
-        assert_eq!(result[1][0], 20);
+        let result = parse_proc_stat(content).unwrap();
+        assert_eq!(result.cores.len(), 1);
+        assert_eq!(result.total[0], 10);
+        assert_eq!(result.cores[&0][0], 20);
+    }
+
+    #[test]
+    fn test_parse_proc_stat_preserves_sparse_ids_and_aggregate() {
+        let stats = parse_proc_stat(
+            "cpu300 30 0 0 70\ncpu2 20 0 0 80\ncpu 50 0 0 150\ncpujunk 999 0 0 0\n",
+        )
+        .unwrap();
+        assert_eq!(stats.total[0], 50);
+        assert_eq!(
+            stats.cores.keys().copied().collect::<Vec<_>>(),
+            vec![2, 300]
+        );
+        assert_eq!(stats.cores[&2][0], 20);
+        assert_eq!(stats.cores[&300][0], 30);
+        assert!(parse_proc_stat("cpu2 20 0 0 80\n").is_err());
+        assert!(parse_proc_stat("").is_err());
+    }
+
+    fn snapshot(cores: &[(usize, u64, u64)]) -> String {
+        let user: u64 = cores.iter().map(|(_, user, _)| user).sum();
+        let idle: u64 = cores.iter().map(|(_, _, idle)| idle).sum();
+        let mut text = format!("cpu {user} 0 0 {idle}\n");
+        for (core, user, idle) in cores {
+            text.push_str(&format!("cpu{core} {user} 0 0 {idle}\n"));
+        }
+        text
+    }
+
+    #[tokio::test]
+    async fn test_cpu_usage_matches_ids_not_row_order() {
+        tokio::time::pause();
+        let mut reader = HardcodedReader::new();
+        reader.add_response(PATH_PROC_STAT, snapshot(&[(2, 0, 100), (7, 0, 100)]));
+        reader.add_response(PATH_PROC_STAT, snapshot(&[(7, 80, 120), (2, 20, 180)]));
+        let stats = CpuUsage::new(reader).cpu_usage().await.unwrap();
+        assert_eq!(
+            stats.cores.iter().map(|c| c.core).collect::<Vec<_>>(),
+            vec![2, 7]
+        );
+        assert!((stats.cores[0].total_usage - 0.2).abs() < f64::EPSILON);
+        assert!((stats.cores[1].total_usage - 0.8).abs() < f64::EPSILON);
+    }
+
+    #[tokio::test]
+    async fn test_cpu_usage_recovers_after_add_remove_and_readd() {
+        tokio::time::pause();
+        let mut reader = HardcodedReader::new();
+        for cores in [
+            vec![(0, 0, 100)],
+            vec![(0, 50, 150), (7, 10, 100)],
+            vec![(0, 100, 200), (7, 90, 120)],
+            vec![(7, 130, 180)],
+            vec![(0, 10, 100), (7, 180, 230)],
+            vec![(0, 60, 150), (7, 230, 280)],
+        ] {
+            reader.add_response(PATH_PROC_STAT, snapshot(&cores));
+        }
+        let ds = CpuUsage::new(reader);
+        let added = ds.cpu_usage().await.unwrap();
+        assert_eq!(
+            added.cores.iter().map(|c| c.core).collect::<Vec<_>>(),
+            vec![0]
+        );
+        let ready = ds.cpu_usage().await.unwrap();
+        assert_eq!(
+            ready.cores.iter().map(|c| c.core).collect::<Vec<_>>(),
+            vec![0, 7]
+        );
+        assert!((ready.cores[1].total_usage - 0.8).abs() < f64::EPSILON);
+        let removed = ds.cpu_usage().await.unwrap();
+        assert_eq!(
+            removed.cores.iter().map(|c| c.core).collect::<Vec<_>>(),
+            vec![7]
+        );
+        let readded = ds.cpu_usage().await.unwrap();
+        assert_eq!(
+            readded.cores.iter().map(|c| c.core).collect::<Vec<_>>(),
+            vec![7]
+        );
+        let ready_again = ds.cpu_usage().await.unwrap();
+        assert_eq!(
+            ready_again.cores.iter().map(|c| c.core).collect::<Vec<_>>(),
+            vec![0, 7]
+        );
+        assert!((ready_again.cores[0].total_usage - 0.5).abs() < f64::EPSILON);
+    }
+
+    #[tokio::test]
+    async fn test_cpu_usage_changed_ids_with_same_core_count() {
+        tokio::time::pause();
+        let mut reader = HardcodedReader::new();
+        reader.add_response(PATH_PROC_STAT, snapshot(&[(0, 0, 100), (2, 0, 100)]));
+        reader.add_response(PATH_PROC_STAT, snapshot(&[(0, 50, 150), (7, 80, 120)]));
+        let stats = CpuUsage::new(reader).cpu_usage().await.unwrap();
+        assert_eq!(stats.cores.len(), 1);
+        assert_eq!(stats.cores[0].core, 0);
+        assert!((stats.cores[0].total_usage - 0.5).abs() < f64::EPSILON);
     }
 
     #[test]

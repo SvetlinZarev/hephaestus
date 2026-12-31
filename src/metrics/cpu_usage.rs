@@ -175,6 +175,9 @@ where
         self.metrics.total_usage.set(stats.total_usage);
         self.update_gauge(&self.metrics.total_breakdown, &stats.total_breakdown, None);
 
+        // Removed/offline CPU IDs must not leave stale per-core series behind.
+        self.metrics.core_usage.reset();
+        self.metrics.core_breakdown.reset();
         for core_stat in stats.cores {
             let core_label = core_stat.core.to_string();
 
@@ -191,5 +194,63 @@ where
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prometheus::TextEncoder;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Source(AtomicUsize);
+    impl DataSource for Source {
+        async fn cpu_usage(&self) -> anyhow::Result<CpuUsageStats> {
+            let ids = match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => vec![2, 7],
+                1 => vec![7],
+                _ => vec![],
+            };
+            Ok(CpuUsageStats {
+                total_usage: 0.5,
+                total_breakdown: CoreStats::default(),
+                cores: ids
+                    .into_iter()
+                    .map(|core| CoreUsageStats {
+                        core,
+                        total_usage: 0.5,
+                        breakdown: CoreStats::default(),
+                    })
+                    .collect(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cpu_usage_removes_offline_core_and_breakdown_series() {
+        let registry = Registry::new();
+        let collector = CpuUsage::new(Config::default(), Source(AtomicUsize::new(0)))
+            .register(&registry)
+            .unwrap();
+        collector.collect().await.unwrap();
+        let text = TextEncoder::new()
+            .encode_to_string(&registry.gather())
+            .unwrap();
+        assert!(text.contains("system_cpu_core_usage_ratio{core=\"2\"} 0.5\n"));
+        assert!(text.contains("system_cpu_core_usage_ratio{core=\"7\"} 0.5\n"));
+        collector.collect().await.unwrap();
+        let text = TextEncoder::new()
+            .encode_to_string(&registry.gather())
+            .unwrap();
+        assert!(!text.contains("core=\"2\""));
+        assert!(text.contains("core=\"7\""));
+        assert!(text.contains("system_cpu_core_time_type_ratio"));
+        collector.collect().await.unwrap();
+        let text = TextEncoder::new()
+            .encode_to_string(&registry.gather())
+            .unwrap();
+        assert!(!text.contains("system_cpu_core_usage_ratio"));
+        assert!(!text.contains("system_cpu_core_time_type_ratio"));
+        assert!(text.contains("system_cpu_usage_ratio 0.5\n"));
     }
 }
