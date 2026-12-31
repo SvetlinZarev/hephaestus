@@ -157,7 +157,10 @@ fn calculate_memory_usage(stats: Option<&ContainerMemoryStats>) -> Option<u64> {
     let mem_stats = stats.stats.as_ref()?;
 
     let usage = stats.usage?;
-    let inactive_file = mem_stats.get("inactive_file").copied().unwrap_or(0);
+    let inactive_file = mem_stats
+        .get("total_inactive_file")
+        .or_else(|| mem_stats.get("inactive_file"))
+        .copied()?;
 
     Some(usage.saturating_sub(inactive_file))
 }
@@ -171,15 +174,11 @@ fn calculate_network_usage(
 
     let rx = net_map
         .values()
-        .map(|n| n.rx_bytes.unwrap_or_default())
-        .sum();
-
+        .try_fold(0u64, |sum, n| sum.checked_add(n.rx_bytes?));
     let tx = net_map
         .values()
-        .map(|n| n.tx_bytes.unwrap_or_default())
-        .sum();
-
-    (Some(rx), Some(tx))
+        .try_fold(0u64, |sum, n| sum.checked_add(n.tx_bytes?));
+    (rx, tx)
 }
 
 #[cfg(test)]
@@ -350,7 +349,7 @@ mod tests {
             stats: Some(HashMap::new()),
             ..Default::default()
         };
-        assert_eq!(calculate_memory_usage(Some(&stats)), Some(512_000_000));
+        assert_eq!(calculate_memory_usage(Some(&stats)), None);
     }
 
     #[test]
@@ -417,6 +416,45 @@ mod tests {
         let (rx, tx) = calculate_network_usage(Some(&networks));
         assert_eq!(rx, Some(0));
         assert_eq!(tx, Some(0));
+    }
+
+    #[test]
+    fn test_network_missing_counters_or_overflow_omit_only_affected_direction() {
+        for rx in [None, Some(u64::MAX)] {
+            let networks = HashMap::from([
+                (
+                    "eth0".to_string(),
+                    ContainerNetworkStats {
+                        rx_bytes: Some(1),
+                        tx_bytes: Some(2),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "eth1".to_string(),
+                    ContainerNetworkStats {
+                        rx_bytes: rx,
+                        tx_bytes: Some(3),
+                        ..Default::default()
+                    },
+                ),
+            ]);
+            assert_eq!(calculate_network_usage(Some(&networks)), (None, Some(5)));
+        }
+    }
+
+    #[test]
+    fn test_memory_usage_cgroup_v1_cache_and_real_zero_cache() {
+        for (key, inactive, expected) in
+            [("total_inactive_file", 100, 412), ("inactive_file", 0, 512)]
+        {
+            let stats = ContainerMemoryStats {
+                usage: Some(512),
+                stats: Some(HashMap::from([(key.to_string(), inactive)])),
+                ..Default::default()
+            };
+            assert_eq!(calculate_memory_usage(Some(&stats)), Some(expected));
+        }
     }
 
     #[test]
