@@ -11,6 +11,7 @@ use tokio::time::Instant;
 #[derive(Debug, Clone)]
 pub struct ContainerStats {
     pub name: String,
+    // CPU usage in units of one logical CPU (1.0 means one fully busy CPU).
     pub cpu_usage: Option<f64>,
     pub mem_usage_bytes: Option<u64>,
     pub net_rx_bytes: Option<u64>,
@@ -43,8 +44,8 @@ impl Metrics {
         Ok(Self {
             state,
             cpu_usage: Desc::new(
-                "docker_cpu_usage_percent".into(),
-                "CPU usage percentage".into(),
+                "docker_cpu_usage_ratio".into(),
+                "CPU usage ratio (1.0 is one fully busy logical CPU; can exceed 1.0)".into(),
                 labels.clone(),
                 HashMap::new(),
             )?,
@@ -179,5 +180,56 @@ where
             .update_if(stats, |old, new| old.timestamp < new.timestamp);
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prometheus::TextEncoder;
+
+    struct Source;
+
+    impl DataSource for Source {
+        async fn docker_stats(&self) -> anyhow::Result<DockerStats> {
+            Ok(DockerStats {
+                timestamp: Instant::now(),
+                containers: [
+                    ("idle", Some(0.0)),
+                    ("busy", Some(0.8)),
+                    ("multicore", Some(2.0)),
+                    ("unavailable", None),
+                ]
+                .into_iter()
+                .map(|(name, cpu_usage)| ContainerStats {
+                    name: name.into(),
+                    cpu_usage,
+                    mem_usage_bytes: None,
+                    net_rx_bytes: None,
+                    net_tx_bytes: None,
+                })
+                .collect(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cpu_usage_exposes_ratio_including_idle_and_multicore() {
+        let registry = Registry::new();
+        let collector = Docker::new(Config::default(), Source)
+            .register(&registry)
+            .unwrap();
+        collector.collect().await.unwrap();
+
+        let families = registry.gather();
+        assert_eq!(families.len(), 1);
+        assert_eq!(families[0].name(), "docker_cpu_usage_ratio");
+        assert_eq!(families[0].get_metric().len(), 3);
+        let text = TextEncoder::new().encode_to_string(&families).unwrap();
+        assert!(text.contains("docker_cpu_usage_ratio{container=\"idle\"} 0\n"));
+        assert!(text.contains("docker_cpu_usage_ratio{container=\"busy\"} 0.8\n"));
+        assert!(text.contains("docker_cpu_usage_ratio{container=\"multicore\"} 2\n"));
+        assert!(!text.contains("docker_cpu_usage_percent"));
+        assert!(!text.contains("container=\"unavailable\""));
     }
 }
