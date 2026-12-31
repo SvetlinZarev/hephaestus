@@ -212,7 +212,7 @@ impl Metrics {
             )?,
             sata_wear_level: Desc::new(
                 "system_smart_sata_wear_level_ratio".into(),
-                "SATA SSD wear level (1.0 is new, 0.0 is end of life)".into(),
+                "SATA SSD remaining rated life ratio (1.0 is new, 0.0 is exhausted)".into(),
                 labels.clone(),
                 HashMap::new(),
             )?,
